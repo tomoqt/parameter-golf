@@ -170,6 +170,193 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
+def lerp(a: float, b: float, mix: float) -> float:
+    return a + (b - a) * mix
+
+
+def phase_mix(progress: float, start: float, end: float) -> float:
+    if end <= start:
+        return 1.0
+    return min(max((progress - start) / (end - start), 0.0), 1.0)
+
+
+def cosine_bell(progress: float, start: float, peak: float, end: float) -> float:
+    if progress <= start or progress >= end:
+        return 0.0
+    if progress <= peak:
+        return 0.5 - 0.5 * math.cos(math.pi * phase_mix(progress, start, peak))
+    return 0.5 + 0.5 * math.cos(math.pi * phase_mix(progress, peak, end))
+
+
+def cooldown_hold_scale(progress: float, start: float, mid: float, end: float, floor: float) -> float:
+    if progress < start:
+        return 1.0
+    if progress < mid:
+        return lerp(1.0, floor, phase_mix(progress, start, mid))
+    if progress < end:
+        return floor
+    return floor
+
+
+def cleanup_wedge_scale(progress: float, boost: float) -> float:
+    return 1.0 + boost * cosine_bell(progress, OUTPUT_CLEANUP_START, OUTPUT_CLEANUP_PEAK, OUTPUT_CLEANUP_END)
+
+
+def scale_adam_state(optimizer: torch.optim.Optimizer | None, exp_avg_shrink: float, exp_avg_sq_shrink: float) -> None:
+    if optimizer is None:
+        return
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state:
+                continue
+            if "exp_avg" in state:
+                state["exp_avg"].mul_(exp_avg_shrink)
+            if "exp_avg_sq" in state:
+                state["exp_avg_sq"].mul_(exp_avg_sq_shrink)
+
+
+def scale_muon_state(optimizer: Muon, shape_class: str, momentum_shrink: float) -> None:
+    for group in optimizer.param_groups:
+        if group.get("shape_class") != shape_class:
+            continue
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state or "momentum_buffer" not in state:
+                continue
+            state["momentum_buffer"].mul_(momentum_shrink)
+
+
+def reset_muon_state(optimizer: Muon) -> None:
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state or "momentum_buffer" not in state:
+                continue
+            state["momentum_buffer"].zero_()
+
+
+def rre_extrapolate(iterates: list[Tensor], regularization: float = 1e-6) -> Tensor:
+    k = len(iterates) - 1
+    if k < 2:
+        return iterates[-1].clone()
+
+    orig_dtype = iterates[0].dtype
+    iterates_f32 = [x.float() for x in iterates]
+    diffs = [iterates_f32[i + 1] - iterates_f32[i] for i in range(k)]
+    stacked = torch.stack(diffs)
+    gram = stacked @ stacked.T
+    reg = regularization * torch.trace(gram) / k + 1e-10
+    gram = gram + reg * torch.eye(k, device=gram.device, dtype=gram.dtype)
+    ones = torch.ones(k, device=gram.device, dtype=gram.dtype)
+
+    try:
+        coeffs = torch.linalg.solve(gram, ones)
+        coeffs = coeffs / coeffs.sum()
+    except Exception:
+        return iterates[-1].clone()
+
+    gamma = torch.flip(torch.cumsum(torch.flip(coeffs, [0]), 0), [0])
+    return (iterates_f32[-1] - (gamma @ stacked)).to(orig_dtype)
+
+
+class LateMuonRRE:
+    def __init__(self, params: list[Tensor], extrap_every: int, num_checkpoints: int, start_progress: float, regularization: float):
+        self.params = list(params)
+        self.extrap_every = extrap_every
+        self.num_checkpoints = num_checkpoints
+        self.start_progress = start_progress
+        self.regularization = regularization
+        self.histories: list[list[Tensor]] = [[] for _ in self.params]
+
+    @torch.no_grad()
+    def maybe_step(self, step: int, progress: float, optimizer: Muon) -> bool:
+        for history, param in zip(self.histories, self.params, strict=True):
+            history.append(param.data.flatten().detach().clone())
+            if len(history) > self.num_checkpoints:
+                history.pop(0)
+
+        if progress < self.start_progress or step % self.extrap_every != 0:
+            return False
+        if any(len(history) < self.num_checkpoints for history in self.histories):
+            return False
+
+        for history, param in zip(self.histories, self.params, strict=True):
+            extrapolated = rre_extrapolate(history, regularization=self.regularization)
+            param.data.copy_(extrapolated.view_as(param))
+            history[:] = [extrapolated.clone()]
+        reset_muon_state(optimizer)
+        return True
+
+
+# Autoresearch fusion: preserve the winning record architecture and add the public
+# freshness ladder + late RRE schedule mechanics from the runner-up autoresearch line.
+FRESHNESS_ADAM_START = 0.72
+FRESHNESS_RECT_MUON_START = 0.84
+FRESHNESS_SQUARE_MUON_START = 0.90
+FRESHNESS_HEAD_EXP_AVG_SHRINK = 0.74
+FRESHNESS_HEAD_EXP_AVG_SQ_SHRINK = 0.90
+FRESHNESS_TOKEN_EXP_AVG_SHRINK = 0.84
+FRESHNESS_TOKEN_EXP_AVG_SQ_SHRINK = 0.94
+FRESHNESS_RECT_MUON_MOMENTUM_SHRINK = 0.90
+FRESHNESS_SQUARE_MUON_MOMENTUM_SHRINK = 0.92
+OUTPUT_CLEANUP_START = 0.90
+OUTPUT_CLEANUP_PEAK = 0.96
+OUTPUT_CLEANUP_END = 1.00
+HEAD_CLEANUP_BOOST = 0.12
+TOKEN_CLEANUP_BOOST = 0.16
+SCALAR_CLEANUP_BOOST = 0.08
+TOKEN_COOL_START = 0.22
+TOKEN_COOL_MID = 0.40
+TOKEN_COOL_END = 0.84
+TOKEN_COOL_FINAL_FRAC = 0.46
+HEAD_COOL_START = 0.26
+HEAD_COOL_MID = 0.46
+HEAD_COOL_END = 0.86
+HEAD_COOL_FINAL_FRAC = 0.56
+GEOMETRY_MUON_HEAT_START = 0.58
+GEOMETRY_MUON_RECT_BOOST = 0.05
+GEOMETRY_MUON_SQUARE_BOOST = 0.08
+RRE_EVERY = 24
+RRE_NUM_CHECKPOINTS = 4
+RRE_LATE_START = 0.68
+RRE_REGULARIZATION = 1e-6
+EXTRAP_COOLDOWN_START = 0.70
+EXTRAP_FINAL_LR_SCALE = 0.58
+EXTRAP_FINAL_MUON_MOMENTUM_DROP = 0.04
+
+
+def get_output_scale(kind: str, progress: float) -> float:
+    if kind == "head":
+        cool = cooldown_hold_scale(progress, HEAD_COOL_START, HEAD_COOL_MID, HEAD_COOL_END, HEAD_COOL_FINAL_FRAC)
+        return cool * cleanup_wedge_scale(progress, HEAD_CLEANUP_BOOST)
+    if kind == "token":
+        cool = cooldown_hold_scale(progress, TOKEN_COOL_START, TOKEN_COOL_MID, TOKEN_COOL_END, TOKEN_COOL_FINAL_FRAC)
+        return cool * cleanup_wedge_scale(progress, TOKEN_CLEANUP_BOOST)
+    if kind == "scalar":
+        return cleanup_wedge_scale(progress, SCALAR_CLEANUP_BOOST)
+    return 1.0
+
+
+def get_geometry_scale(shape_class: str, progress: float) -> float:
+    boost = GEOMETRY_MUON_SQUARE_BOOST if shape_class == "square" else GEOMETRY_MUON_RECT_BOOST
+    if progress < GEOMETRY_MUON_HEAT_START:
+        return 1.0
+    return lerp(1.0, 1.0 + boost, phase_mix(progress, GEOMETRY_MUON_HEAT_START, 1.0))
+
+
+def get_extrap_cooldown_scale(progress: float) -> float:
+    if progress < EXTRAP_COOLDOWN_START:
+        return 1.0
+    return lerp(1.0, EXTRAP_FINAL_LR_SCALE, phase_mix(progress, EXTRAP_COOLDOWN_START, 1.0))
+
+
+def get_extrap_momentum_cooldown(progress: float) -> float:
+    if progress < EXTRAP_COOLDOWN_START:
+        return 0.0
+    return lerp(0.0, EXTRAP_FINAL_MUON_MOMENTUM_DROP, phase_mix(progress, EXTRAP_COOLDOWN_START, 1.0))
+
+
 # -----------------------------
 # TOKENIZER-AGNOSTIC EVALUATION
 # -----------------------------
@@ -925,9 +1112,13 @@ def main() -> None:
     model: nn.Module = DDP(compiled_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else compiled_model
 
     block_named_params = list(base_model.blocks.named_parameters())
-    matrix_params = [
+    square_matrix_params = [
         p for name, p in block_named_params
-        if p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        if p.ndim == 2 and p.shape[0] == p.shape[1] and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+    ]
+    rect_matrix_params = [
+        p for name, p in block_named_params
+        if p.ndim == 2 and p.shape[0] != p.shape[1] and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
     ]
     scalar_params = [
         p for name, p in block_named_params
@@ -944,7 +1135,8 @@ def main() -> None:
     if base_model.bigram is not None:
         tok_params.append({"params": [base_model.bigram.embed.weight], "lr": token_lr, "base_lr": token_lr})
         if base_model.bigram.proj is not None:
-            matrix_params.append(base_model.bigram.proj.weight)
+            target = square_matrix_params if base_model.bigram.proj.weight.shape[0] == base_model.bigram.proj.weight.shape[1] else rect_matrix_params
+            target.append(base_model.bigram.proj.weight)
 
     optimizer_tok = torch.optim.AdamW(
         tok_params,
@@ -954,7 +1146,22 @@ def main() -> None:
         fused=True,
     )
     optimizer_muon = Muon(
-        matrix_params,
+        [
+            {
+                "params": rect_matrix_params,
+                "lr": args.matrix_lr,
+                "momentum": args.muon_momentum,
+                "backend_steps": args.muon_backend_steps,
+                "shape_class": "rect",
+            },
+            {
+                "params": square_matrix_params,
+                "lr": args.matrix_lr,
+                "momentum": args.muon_momentum,
+                "backend_steps": args.muon_backend_steps,
+                "shape_class": "square",
+            },
+        ],
         lr=args.matrix_lr,
         momentum=args.muon_momentum,
         backend_steps=args.muon_backend_steps,
@@ -970,6 +1177,7 @@ def main() -> None:
         fused=True,
     )
     optimizers: list[torch.optim.Optimizer] = [optimizer_tok, optimizer_muon, optimizer_scalar]
+    optimizer_head: torch.optim.Optimizer | None = None
     if base_model.lm_head is not None:
         optimizer_head = torch.optim.Adam(
             [{"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr}],
@@ -978,6 +1186,8 @@ def main() -> None:
             fused=True,
         )
         optimizers.insert(1, optimizer_head)
+    late_rre = LateMuonRRE(rect_matrix_params + square_matrix_params, RRE_EVERY, RRE_NUM_CHECKPOINTS, RRE_LATE_START, RRE_REGULARIZATION)
+    freshness_flags = {"adam": False, "rect": False, "square": False}
 
     n_params = sum(p.numel() for p in base_model.parameters())
     log0(f"model_params:{n_params}")
@@ -1013,6 +1223,12 @@ def main() -> None:
         warmdown_ms = args.warmdown_iters * step_ms
         remaining_ms = max(max_wallclock_ms - elapsed_ms, 0.0)
         return remaining_ms / max(warmdown_ms, 1e-9) if remaining_ms <= warmdown_ms else 1.0
+
+    def schedule_progress(step: int, elapsed_ms: float) -> float:
+        step_progress = min(step / max(args.iterations, 1), 1.0)
+        if max_wallclock_ms is None:
+            return step_progress
+        return min(max(step_progress, elapsed_ms / max(max_wallclock_ms, 1.0)), 1.0)
 
     if args.warmup_steps > 0:
         initial_model_state = {name: tensor.detach().cpu().clone() for name, tensor in base_model.state_dict().items()}
@@ -1076,6 +1292,7 @@ def main() -> None:
             break
 
         elapsed_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
+        progress = schedule_progress(step, elapsed_ms)
         scale = lr_mul(step, elapsed_ms)
         zero_grad_all()
         train_loss = torch.zeros((), device=device)
@@ -1091,17 +1308,37 @@ def main() -> None:
 
         frac = min(step / args.muon_momentum_warmup_steps, 1.0) if args.muon_momentum_warmup_steps > 0 else 1.0
         muon_momentum = (1 - frac) * args.muon_momentum_warmup_start + frac * args.muon_momentum
+        muon_momentum = max(0.80, muon_momentum - get_extrap_momentum_cooldown(progress))
         for group in optimizer_muon.param_groups:
             group["momentum"] = muon_momentum
 
-        for opt in optimizers:
-            for group in opt.param_groups:
-                group["lr"] = group["base_lr"] * scale
+        if not freshness_flags["adam"] and progress >= FRESHNESS_ADAM_START:
+            scale_adam_state(optimizer_head, FRESHNESS_HEAD_EXP_AVG_SHRINK, FRESHNESS_HEAD_EXP_AVG_SQ_SHRINK)
+            scale_adam_state(optimizer_tok, FRESHNESS_TOKEN_EXP_AVG_SHRINK, FRESHNESS_TOKEN_EXP_AVG_SQ_SHRINK)
+            freshness_flags["adam"] = True
+        if not freshness_flags["rect"] and progress >= FRESHNESS_RECT_MUON_START:
+            scale_muon_state(optimizer_muon, "rect", FRESHNESS_RECT_MUON_MOMENTUM_SHRINK)
+            freshness_flags["rect"] = True
+        if not freshness_flags["square"] and progress >= FRESHNESS_SQUARE_MUON_START:
+            scale_muon_state(optimizer_muon, "square", FRESHNESS_SQUARE_MUON_MOMENTUM_SHRINK)
+            freshness_flags["square"] = True
+
+        extrap_scale = get_extrap_cooldown_scale(progress)
+        for group in optimizer_tok.param_groups:
+            group["lr"] = group["base_lr"] * scale * extrap_scale * get_output_scale("token", progress)
+        if optimizer_head is not None:
+            for group in optimizer_head.param_groups:
+                group["lr"] = group["base_lr"] * scale * extrap_scale * get_output_scale("head", progress)
+        for group in optimizer_scalar.param_groups:
+            group["lr"] = group["base_lr"] * scale * extrap_scale * get_output_scale("scalar", progress)
+        for group in optimizer_muon.param_groups:
+            group["lr"] = group["base_lr"] * scale * extrap_scale * get_geometry_scale(group["shape_class"], progress)
 
         if args.grad_clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(base_model.parameters(), args.grad_clip_norm)
         for opt in optimizers:
             opt.step()
+        did_extrap = late_rre.maybe_step(step + 1, progress, optimizer_muon)
         zero_grad_all()
 
         step += 1
@@ -1127,6 +1364,8 @@ def main() -> None:
                 f"step:{step}/{args.iterations} train_loss:{train_loss.item():.4f} "
                 f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms"
             )
+        if did_extrap:
+            log0(f"late_rre step:{step} progress:{progress:.3f} checkpoints:{RRE_NUM_CHECKPOINTS} every:{RRE_EVERY}")
 
         reached_cap = max_wallclock_ms is not None and approx_training_time_ms >= max_wallclock_ms
         if distributed and max_wallclock_ms is not None:
