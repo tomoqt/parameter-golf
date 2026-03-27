@@ -258,10 +258,10 @@ def _mobius_backward(ctx, grad_out):
     if grad_c is not None:
         if cache.get('per_head', False):
             grad_c = grad_c / float(cache['n_head'])
+        grad_c = _reduce_per_head_like(grad_c, c, cache)
         mask = _clamp_mask(c)
         if mask is not None:
             grad_c = grad_c * mask
-        grad_c = _reduce_per_head_like(grad_c, c, cache)
 
     return (
         grad_x,
@@ -343,10 +343,10 @@ def _expmap_backward(ctx, grad_out):
             grad_c = grad_c + ds_dc * grad_s
         if cache.get('per_head', False):
             grad_c = grad_c / float(cache['n_head'])
+        grad_c = _reduce_per_head_like(grad_c, c, cache)
         mask = _clamp_mask(c)
         if mask is not None:
             grad_c = grad_c * mask
-        grad_c = _reduce_per_head_like(grad_c, c, cache)
 
     return (
         grad_x,
@@ -428,10 +428,10 @@ def _logmap_backward(ctx, grad_out):
             grad_c = grad_c + dt_dc * grad_t
         if cache.get('per_head', False):
             grad_c = grad_c / float(cache['n_head'])
+        grad_c = _reduce_per_head_like(grad_c, c, cache)
         mask = _clamp_mask(c)
         if mask is not None:
             grad_c = grad_c * mask
-        grad_c = _reduce_per_head_like(grad_c, c, cache)
 
     return (
         grad_x,
