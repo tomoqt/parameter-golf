@@ -1188,7 +1188,7 @@ class GPT(nn.Module):
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
             logits_proj = self.lm_head(x)
         logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
-        return F.cross_entropy(logits.float(), targets, reduction="mean")
+        return F.cross_entropy(logits, targets, reduction="mean")
 
     def forward_logits(self, input_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
@@ -1258,7 +1258,7 @@ def eval_val_sliding(
             with torch.autocast(device_type="cuda", dtype=model_dtype, enabled=autocast_enabled):
                 logits = base_model.forward_logits(x_batch)
             nll = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)).float(),
+                logits.reshape(-1, logits.size(-1)),
                 y_batch.reshape(-1),
                 reduction="none",
             ).reshape(bsz, seq_len)
