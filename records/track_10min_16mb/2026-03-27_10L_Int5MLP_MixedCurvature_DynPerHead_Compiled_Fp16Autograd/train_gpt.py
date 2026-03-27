@@ -1412,7 +1412,7 @@ def main() -> None:
         fixed_curvature=args.fixed_curvature,
         dynamic_curvature=args.dynamic_curvature,
         per_head_curvature=args.per_head_curvature,
-    ).to(device=device, dtype=model_dtype)
+    ).to(device)
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
             module.float()

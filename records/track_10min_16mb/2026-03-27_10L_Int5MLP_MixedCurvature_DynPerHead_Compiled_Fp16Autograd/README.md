@@ -10,7 +10,7 @@ Mixed-curvature configuration:
 - logmap/expmap transport around both sublayers
 - vendored `hyperbolic_ops_compiled.py` + `hyperbolic_ops_autograd.py` from the Flywheel graph
 - compiled hyperbolic op backend selected with `HYPERBOLIC_OP_BACKEND=compiled`
-- `float16` model/autocast path selected with `MODEL_DTYPE=float16`
+- `float16` autocast + GradScaler path selected with `MODEL_DTYPE=float16` while keeping model weights in fp32
 - no cudagraph fast path; the Flywheel graph marked that path unstable on backward
 
 Integrated speed-oriented changes from the Flywheel graph:
