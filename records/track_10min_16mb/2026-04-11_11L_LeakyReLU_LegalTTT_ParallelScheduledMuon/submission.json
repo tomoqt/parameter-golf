@@ -1,0 +1,9 @@
+{
+  "name": "LeakyReLU\u00b2 + Legal Score-First TTT + Parallel Scheduled Muon",
+  "val_bpb": null,
+  "bytes_total": null,
+  "blurb": "Current live record stack plus scheduled Muon: entropy-law power(g=2) controller on Parallel Muon with p in [0.0, 0.2], low-rank SVD gradient entropy tracking every 4 steps, and oscillatory modulation. Pending 8xH100 validation run.",
+  "author": "tomoqt",
+  "github_id": "tomoqt",
+  "date": "2026-04-11"
+}
